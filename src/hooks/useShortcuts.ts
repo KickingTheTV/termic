@@ -76,6 +76,19 @@ export function useShortcuts() {
         return;
       }
 
+      // ⌘J → quick-switch session palette. GLOBAL — works from anywhere
+      // (dashboard included), so no `wsId` gate. Toggles: open if closed,
+      // close if open. NO `isTyping` guard — xterm's hidden textarea
+      // always reports as typing, and we want ⌘J to fire from a focused
+      // terminal too (same rationale as ⌘P below).
+      if (e.key.toLowerCase() === "j" && !e.shiftKey) {
+        e.preventDefault();
+        const ui = useUI.getState();
+        if (ui.sessionSwitcherOpen) ui.closeSessionSwitcher();
+        else ui.openSessionSwitcher();
+        return;
+      }
+
       // ⌘P → file finder (Sublime / VS Code convention). NO `isTyping`
       // guard — xterm's hidden textarea always reports as typing, and we
       // want ⌘P to fire from the terminal too. Scoped to having an

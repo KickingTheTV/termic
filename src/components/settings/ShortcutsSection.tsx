@@ -10,6 +10,7 @@ type Row = { label: string; keys: string[] };
 
 const ROWS: Row[] = [
   { label: "Open settings",                 keys: ["⌘,"] },
+  { label: "Quick switch session",          keys: ["⌘J"] },
   { label: "Jump to workspace 1…9",         keys: ["⌘1 – ⌘9"] },
   { label: "Focus active terminal",         keys: ["⌘L"] },
   { label: "Previous tab",                  keys: ["⇧⌘["] },

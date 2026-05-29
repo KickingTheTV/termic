@@ -47,6 +47,10 @@ interface UIState {
   fileFinderWsId: string | null;
   /** ⇧⌘F find-in-files dialog — workspace id, null = closed. */
   findInFilesWsId: string | null;
+  /** ⌘J quick-switch session palette. Global (not workspace-scoped) —
+   *  summonable from anywhere, including the dashboard. Lives here so
+   *  toggling it doesn't churn the workspace tree. */
+  sessionSwitcherOpen: boolean;
   /** Global "blocking work in flight" message. Shows a centered loader over
    *  the whole window so the user knows the freeze is intentional. Set for
    *  unavoidably-synchronous IPC calls like `workspace_archive` that take
@@ -85,6 +89,8 @@ interface UIState {
   closeFileFinder: () => void;
   openFindInFiles: (wsId: string) => void;
   closeFindInFiles: () => void;
+  openSessionSwitcher: () => void;
+  closeSessionSwitcher: () => void;
   setBusy: (msg: string | null) => void;
   /** Open the global confirm modal. Returns a Promise that resolves
    *  to true (user confirmed) or false (cancelled / dismissed). Drop-in
@@ -141,6 +147,7 @@ export const useUI = create<UIState>(set => ({
   sandboxForWsId: null,
   fileFinderWsId: null,
   findInFilesWsId: null,
+  sessionSwitcherOpen: false,
   busyMessage: null,
   confirm: null,
   pendingSandboxRestarts: new Set<string>(),
@@ -165,6 +172,8 @@ export const useUI = create<UIState>(set => ({
   closeFileFinder:   () => set({ fileFinderWsId: null }),
   openFindInFiles:   (wsId) => set({ findInFilesWsId: wsId }),
   closeFindInFiles:  () => set({ findInFilesWsId: null }),
+  openSessionSwitcher:  () => set({ sessionSwitcherOpen: true }),
+  closeSessionSwitcher: () => set({ sessionSwitcherOpen: false }),
   setBusy:           (msg) => set({ busyMessage: msg }),
   setNotifyRoute:    (route) => set({
     notifyRoute: route ? { ...route, firedAt: Date.now() } : null,

@@ -6,7 +6,7 @@ import { useApp, useWorkspaceTabs, useActiveTabId } from "@/store/app";
 import { usePrefs } from "@/store/prefs";
 import { Button } from "@/components/ui/Button";
 import { Tip } from "@/components/ui/Tooltip";
-import { LayoutGrid, History, FolderPlus, Settings, Plus, Archive, Layers, Moon, Cog, GitBranchPlus, FolderGit2, ChevronRight, ChevronDown, Bell, Bug, Mail, Shield, X, Pencil, Copy, ChevronsDownUp, ChevronsUpDown, Check } from "lucide-react";
+import { LayoutGrid, History, FolderPlus, Settings, Plus, Archive, Layers, Moon, Cog, GitBranchPlus, FolderGit2, ChevronRight, ChevronDown, Bug, Mail, Shield, X, Pencil, Copy, ChevronsDownUp, ChevronsUpDown, Check } from "lucide-react";
 import { DropdownRoot, DropdownTrigger, DropdownMenu, DropdownItem, DropdownSeparator, DropdownLabel } from "@/components/ui/Dropdown";
 import { ProjectActionsMenuItems } from "./ProjectActionsMenuItems";
 import { UpdateCard } from "./UpdateCard";
@@ -17,6 +17,7 @@ import { cn } from "@/lib/utils";
 import { requestCloseTab } from "@/lib/closeTab";
 import { workspaceRename, projectRename, workspaceArchive, workspaceOpenRepo, openPath, projectReorder } from "@/lib/ipc";
 import { ResizeHandle } from "@/components/ui/ResizeHandle";
+import { TabBadge } from "@/components/ui/TabBadge";
 import type { Workspace, TerminalTab } from "@/lib/types";
 
 /** Pick a default name for a freshly-created repo-root workspace.
@@ -598,38 +599,6 @@ function iconSize(compact: boolean) {
   // Compact mode jumps to h-6 (24px) — icon-only mode benefits more from
   // the size since there's no label crutch.
   return compact ? "h-6 w-6" : "h-[18px] w-[18px]";
-}
-
-// Tiny status badge reused on both the workspace header (aggregated, when
-// collapsed) and on each tab child row.
-//   done      → solid blue bullet (work finished, untouched until input)
-//   attention → orange bell (agent explicitly blocked on user)
-// The "working" spinner is intentionally NOT rendered — too many false
-// positives in real-world TUIs (Claude Code's continuous redraws,
-// Codex's status counter). The internal workState=="working" is still
-// tracked so the done detector can fire on busy→idle transitions.
-function TabBadge({ reason }: { reason: "attention" | "done" }) {
-  if (reason === "attention") {
-    return (
-      <span className="shrink-0 text-[var(--color-warn)]" title="Agent needs your input">
-        <Bell className="h-3 w-3" strokeWidth={2.5} />
-      </span>
-    );
-  }
-  // done — solid blue bullet, iTerm2-style. Uses --color-info if defined,
-  // falls back to a literal blue. h-3.5 visually matches the bell + spinner.
-  return (
-    <span
-      className="shrink-0 flex items-center justify-center"
-      title="Agent finished a turn"
-      aria-label="Work done"
-    >
-      <span
-        className="block h-2 w-2 rounded-full"
-        style={{ backgroundColor: "var(--color-info, #4aa3ff)" }}
-      />
-    </span>
-  );
 }
 
 // ─── WorkspaceRow ────────────────────────────────────────────────────────────

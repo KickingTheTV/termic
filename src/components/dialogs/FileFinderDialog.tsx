@@ -10,103 +10,10 @@ import { useApp } from "@/store/app";
 import { workspaceListFilesForFinder } from "@/lib/ipc";
 import { fileIconUrl } from "@/lib/explorer/iconResolver";
 import { cn } from "@/lib/utils";
+import { fuzzyScore, type Scored } from "@/lib/fuzzy";
+import { Highlighted } from "@/components/ui/Highlighted";
 
 const MAX_RESULTS = 50;
-
-interface Scored {
-  path: string;
-  score: number;
-  /** Indexes into `path` that matched a query char — for bolding. */
-  matches: number[];
-}
-
-/**
- * Single-term match. Tries substring first (so "review" highlights the
- * full contiguous "Review", not scattered r-e-v-i-e-w chars greedily
- * picked from earlier in the path) — preferring occurrences inside the
- * basename and at word boundaries. Falls back to subsequence.
- */
-function matchTerm(s: string, lower: string, term: string, slash: number): { score: number; matches: number[] } | null {
-  const t = term.toLowerCase();
-  // Substring fast path: scan all occurrences, pick the best by
-  // basename-ness + word-boundary-ness. Contiguous matches always beat
-  // scattered subsequence matches (huge consecutive bonus below).
-  let bestSubstr: { idx: number; score: number } | null = null;
-  for (let i = lower.indexOf(t); i !== -1; i = lower.indexOf(t, i + 1)) {
-    let sc = 100 + t.length * 9; // baseline: contiguous run of t.length chars
-    const prev = i > 0 ? s[i - 1] : "/";
-    if (prev === "/" || prev === "-" || prev === "_" || prev === ".") sc += 10;
-    if (i > slash) sc += 8;
-    sc -= i * 0.05; // mild earlier-is-better tiebreak
-    if (!bestSubstr || sc > bestSubstr.score) bestSubstr = { idx: i, score: sc };
-  }
-  if (bestSubstr) {
-    const matches: number[] = [];
-    for (let i = 0; i < t.length; i++) matches.push(bestSubstr.idx + i);
-    return { score: bestSubstr.score, matches };
-  }
-  // Subsequence fallback for typos / out-of-order chars.
-  const matches: number[] = [];
-  let qi = 0;
-  let prevMatch = -2;
-  let score = 0;
-  for (let i = 0; i < lower.length && qi < t.length; i++) {
-    if (lower[i] !== t[qi]) continue;
-    matches.push(i);
-    let bonus = 1;
-    if (i === prevMatch + 1) bonus += 8;
-    const prev = i > 0 ? s[i - 1] : "/";
-    if (prev === "/" || prev === "-" || prev === "_" || prev === ".") bonus += 4;
-    if (i > slash) bonus += 2;
-    if (s[i] === term[qi]) bonus += 1;
-    score += bonus;
-    prevMatch = i;
-    qi++;
-  }
-  if (qi < t.length) return null;
-  return { score, matches };
-}
-
-/**
- * Fuzzy match. Splits the query on whitespace into AND-ed terms — every
- * term must subsequence-match (Sublime / fzf convention: "components
- * broa" finds files containing both). Each term gets its own independent
- * pass so the order/positions of terms don't have to line up.
- */
-function fuzzyScore(s: string, query: string): Scored | null {
-  if (!query) return { path: s, score: 0, matches: [] };
-  const terms = query.split(/\s+/).filter(Boolean);
-  if (!terms.length) return { path: s, score: 0, matches: [] };
-  const lower = s.toLowerCase();
-  const slash = s.lastIndexOf("/");
-  const allMatches = new Set<number>();
-  let total = 0;
-  for (const t of terms) {
-    const r = matchTerm(s, lower, t, slash);
-    if (!r) return null;
-    total += r.score;
-    for (const m of r.matches) allMatches.add(m);
-  }
-  total -= s.length * 0.01;
-  return { path: s, score: total, matches: [...allMatches].sort((a, b) => a - b) };
-}
-
-function Highlighted({ text, matches }: { text: string; matches: number[] }) {
-  if (!matches.length) return <>{text}</>;
-  const set = new Set(matches);
-  const out: React.ReactNode[] = [];
-  let buf = "";
-  for (let i = 0; i < text.length; i++) {
-    if (set.has(i)) {
-      if (buf) { out.push(buf); buf = ""; }
-      out.push(<b key={i} className="text-[var(--color-accent)] font-semibold">{text[i]}</b>);
-    } else {
-      buf += text[i];
-    }
-  }
-  if (buf) out.push(buf);
-  return <>{out}</>;
-}
 
 export function FileFinderDialog() {
   const wsId = useUI(s => s.fileFinderWsId);
@@ -147,7 +54,7 @@ export function FileFinderDialog() {
   const results = useMemo<Scored[]>(() => {
     if (!files.length) return [];
     if (!query) {
-      return files.slice(0, MAX_RESULTS).map(p => ({ path: p, score: 0, matches: [] }));
+      return files.slice(0, MAX_RESULTS).map(p => ({ item: p, score: 0, matches: [] }));
     }
     const scored: Scored[] = [];
     for (const f of files) {
@@ -195,7 +102,7 @@ export function FileFinderDialog() {
     } else if (e.key === "Enter") {
       e.preventDefault();
       const r = results[activeIdx];
-      if (r) pick(r.path);
+      if (r) pick(r.item);
     } else if (e.key === "Escape") {
       e.preventDefault();
       close();
@@ -246,8 +153,8 @@ export function FileFinderDialog() {
               </div>
             )}
             {results.map((r, i) => {
-              const name = r.path.split("/").pop() || r.path;
-              const dir = r.path.slice(0, r.path.length - name.length);
+              const name = r.item.split("/").pop() || r.item;
+              const dir = r.item.slice(0, r.item.length - name.length);
               // Translate absolute match indexes into name- and dir-relative
               // ones so each Highlighted span gets its own subset.
               const nameStart = dir.length;
@@ -255,9 +162,9 @@ export function FileFinderDialog() {
               const dirMatches = r.matches.filter(m => m < nameStart);
               return (
                 <button
-                  key={r.path}
+                  key={r.item}
                   data-row={i}
-                  onClick={() => pick(r.path)}
+                  onClick={() => pick(r.item)}
                   onMouseMove={() => setActiveIdx(i)}
                   className={cn(
                     "flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13px]",
