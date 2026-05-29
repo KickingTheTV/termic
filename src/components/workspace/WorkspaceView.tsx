@@ -5,9 +5,11 @@
 // Per-tab content stays mounted across tab switches (we toggle visibility
 // instead of unmount) — terminals MUST keep their xterm instances alive.
 
-import { lazy, Suspense, useEffect, useRef } from "react";
-import type { Workspace } from "@/lib/types";
-import { useApp, useWorkspaceTabs, useActiveTabId } from "@/store/app";
+import { lazy, Suspense, useEffect, useRef, type CSSProperties } from "react";
+import type { Workspace, Tab } from "@/lib/types";
+import { useApp, useWorkspaceTabs, useActiveTabId, useVSplit } from "@/store/app";
+import { groupOf, mirrorActive } from "@/lib/split";
+import { useElementWidth } from "@/hooks/useElementWidth";
 import { usePrefs, currentTerminalTheme } from "@/store/prefs";
 import { TabBar } from "./TabBar";
 import { TerminalPane, FooterBar } from "./TerminalPane";
@@ -66,6 +68,40 @@ export function WorkspaceView({ ws }: { ws: Workspace }) {
   const closeBottomTab = useApp(s => s.closeBottomTab);
   const setActiveBottom = useApp(s => s.setActiveBottomTab);
 
+  // Vertical (side-by-side) tab-group split. `vs` is undefined when unsplit.
+  // We measure the pane area and round the split point to an integer pixel so
+  // the divider (and the strip divider in TabBar, measured the same way) never
+  // lands on a fractional pixel that blurs terminal glyphs in WKWebView.
+  const vs = useVSplit(ws.id);
+  const setSplitRatio = useApp(s => s.setSplitRatio);
+  const setSplitFocus = useApp(s => s.setSplitFocus);
+  const paneAreaRef = useRef<HTMLDivElement>(null);
+  const paneW = useElementWidth(paneAreaRef, !!vs);
+  const leftPx = vs && paneW ? Math.round(paneW * vs.ratio) : 0;
+  // The terminal that actually holds keyboard focus = the focused group's
+  // active tab (exactly one when split). Only THIS one gets active=true so the
+  // two visible panes never fight over focus (TerminalPane focuses on active).
+  const focusedActiveId = vs ? mirrorActive(vs) : activeId;
+
+  // Position + visibility for a tab's pane wrapper. Unsplit → fill the area.
+  // Split → occupy its group's half (left:0..leftPx or leftPx..right) and be
+  // visible only when it's that group's active tab. All panes stay mounted
+  // under one parent so toggling the split never remounts a terminal.
+  function paneStyle(t: Tab): CSSProperties {
+    if (!vs) {
+      const visible = t.id === activeId;
+      return { inset: 0, visibility: visible ? "visible" : "hidden", zIndex: visible ? 1 : 0 };
+    }
+    const g = groupOf(vs, t.id);
+    const visible = g === 1 ? t.id === vs.activeRight : t.id === vs.activeLeft;
+    const common: CSSProperties = { top: 0, bottom: 0, visibility: visible ? "visible" : "hidden", zIndex: visible ? 1 : 0 };
+    // leftPx is measured pre-paint (useLayoutEffect) and the split is only
+    // ever toggled on after mount, so paneW is already known here.
+    return g === 0
+      ? { ...common, left: 0, width: leftPx }
+      : { ...common, left: leftPx, right: 0 };
+  }
+
   // Subscribe to themeMode so the terminals-area bg recomputes when the
   // user switches themes — currentTerminalTheme() reads the live store but
   // doesn't trigger a re-render on its own.
@@ -86,19 +122,41 @@ export function WorkspaceView({ ws }: { ws: Workspace }) {
     <div className="flex min-h-0 flex-1 flex-col">
       <TabBar ws={ws} />
       <div ref={containerRef} className="flex min-h-0 flex-1 flex-col">
-        {/* Top: tab content (agent terminal / editor / diff). */}
-        <div className="relative min-h-0 flex-1">
+        {/* Top: tab content (agent terminal / editor / diff). Single PERMANENT
+            parent for every pane — toggling the vertical split or moving a tab
+            between groups only changes inline position/visibility, so no
+            terminal is ever remounted and no PTY respawns. */}
+        <div ref={paneAreaRef} className="relative min-h-0 flex-1">
           {tabs.map(t => (
             <div
               key={t.id}
-              className="absolute inset-0"
-              style={{ visibility: t.id === activeId ? "visible" : "hidden", zIndex: t.id === activeId ? 1 : 0 }}
+              data-pane={vs ? groupOf(vs, t.id) : 0}
+              className="absolute"
+              style={paneStyle(t)}
+              // Click anywhere in a pane focuses its group (so ⌘1-9 / ⌘W /
+              // new tabs target it). No-op when unsplit / already focused.
+              onMouseDown={vs ? () => setSplitFocus(ws.id, groupOf(vs, t.id)) : undefined}
             >
-              {t.type === "terminal" && <TerminalPane ws={ws} tab={t} active={t.id === activeId} />}
+              {t.type === "terminal" && <TerminalPane ws={ws} tab={t} active={t.id === focusedActiveId} />}
               {t.type === "edit"     && <Suspense fallback={null}><EditorPane ws={ws} tab={t} /></Suspense>}
               {t.type === "diff"     && <Suspense fallback={null}><DiffPane   ws={ws} tab={t} /></Suspense>}
             </div>
           ))}
+          {vs && (
+            <ResizeHandle
+              direction="x"
+              style={{ left: leftPx }}
+              onDrag={(dx) => {
+                const w = paneAreaRef.current?.clientWidth ?? paneW;
+                if (!w) return;
+                // Read the LIVE ratio: ResizeHandle captures this onDrag once at
+                // mousedown, so `vs.ratio` would be frozen at drag-start and the
+                // divider would barely move. Same fix the bottom-split uses.
+                const cur = useApp.getState().verticalSplit[ws.id]?.ratio ?? vs.ratio;
+                setSplitRatio(ws.id, (Math.round(w * cur) + dx) / w);
+              }}
+            />
+          )}
         </div>
 
         {/* Optional bottom split: drag handle + tab strip + scratch shells. */}

@@ -2,11 +2,13 @@
 
 import { useEffect, useRef, useState } from "react";
 import type { Workspace, Tab } from "@/lib/types";
-import { useApp, useWorkspaceTabs, useActiveTabId } from "@/store/app";
+import { useApp, useWorkspaceTabs, useActiveTabId, useVSplit } from "@/store/app";
+import { leftTabs as splitLeftTabs, rightTabs as splitRightTabs } from "@/lib/split";
+import { useElementWidth } from "@/hooks/useElementWidth";
 import { Button } from "@/components/ui/Button";
 import { DropdownRoot, DropdownTrigger, DropdownMenu, DropdownItem, DropdownLabel, DropdownSeparator } from "@/components/ui/Dropdown";
 import { CliIcon, CLI_BRAND_COLOR, CLI_LABEL } from "@/icons/cli";
-import { Plus, X, GitCompare, FileText, SquareSplitVertical, Bell, Megaphone } from "lucide-react";
+import { Plus, X, GitCompare, FileText, SquareSplitVertical, SquareSplitHorizontal, Bell, Megaphone } from "lucide-react";
 import { Tip } from "@/components/ui/Tooltip";
 import { useUI } from "@/store/ui";
 import { requestCloseTab } from "@/lib/closeTab";
@@ -16,37 +18,113 @@ import { fileIconUrl } from "@/lib/explorer/iconResolver";
 
 const CLIS = ["claude", "codex", "agy", "gemini", "grok"] as const;
 
+// One strip = one tab GROUP. Unsplit workspaces render a single full-width
+// strip (group 0). A vertically split workspace renders two strips side by
+// side (left=0, right=1), each owning its own "+" picker, rename state, and
+// ⌘T/⌘D listener. The strips align with the panes below because TabBar and
+// WorkspaceView measure the same width and round to the same split point.
 export function TabBar({ ws }: { ws: Workspace }) {
   const tabs = useWorkspaceTabs(ws.id);
   const activeId = useActiveTabId(ws.id);
+  const vs = useVSplit(ws.id);
+  const barRef = useRef<HTMLDivElement>(null);
+  const barW = useElementWidth(barRef, !!vs);
+
+  const chrome = <Chrome ws={ws} split={!!vs} />;
+
+  return (
+    <div
+      ref={barRef}
+      className="flex h-9 shrink-0 border-b border-[var(--color-border-soft)] bg-[var(--color-bg-1)]"
+    >
+      {!vs ? (
+        <TabStrip ws={ws} group={0} tabs={tabs} activeId={activeId} className="flex-1" chrome={chrome} />
+      ) : (
+        <>
+          <TabStrip
+            ws={ws} group={0}
+            tabs={splitLeftTabs(tabs, vs)} activeId={vs.activeLeft}
+            focused={vs.focused === 0}
+            className="border-r border-[var(--color-border-soft)]"
+            style={{ width: Math.round(barW * vs.ratio) }}
+          />
+          <TabStrip
+            ws={ws} group={1}
+            tabs={splitRightTabs(tabs, vs)} activeId={vs.activeRight}
+            focused={vs.focused === 1}
+            className="min-w-0 flex-1"
+            chrome={chrome}
+          />
+        </>
+      )}
+    </div>
+  );
+}
+
+/** Workspace-level chrome: Broadcast, the bottom scratch-shell split toggle,
+ *  and (only while vertically split) the non-destructive un-split button. */
+function Chrome({ ws, split }: { ws: Workspace; split: boolean }) {
+  const openBroadcast = useUI(s => s.openBroadcast);
+  return (
+    <div className="ml-auto flex shrink-0 items-center pr-1">
+      <Tip content="Broadcast a message to all agents from this workspace (⇧⌘B)" side="bottom">
+        <Button size="icon" variant="icon" onClick={() => openBroadcast(ws.id)}>
+          <Megaphone className="h-4 w-4" />
+        </Button>
+      </Tip>
+      {split && <UnsplitButton wsId={ws.id} />}
+      <SplitToggle wsId={ws.id} />
+    </div>
+  );
+}
+
+function TabStrip({ ws, group, tabs, activeId, focused, className, style, chrome }: {
+  ws: Workspace;
+  group: 0 | 1;
+  tabs: Tab[];
+  activeId: string | undefined;
+  /** True when this group has keyboard focus (only meaningful when split). */
+  focused?: boolean;
+  className?: string;
+  style?: React.CSSProperties;
+  chrome?: React.ReactNode;
+}) {
   const setActive = useApp(s => s.setActiveTabId);
   const addTab = useApp(s => s.addTab);
   const renameTab = useApp(s => s.renameTab);
-  // Hide disabled / not-installed agents from the + (new agent) menu.
   const registry = useApp(s => s.agents);
   const detectedClis = useApp(s => s.detectedClis);
   const visibleClis = visibleCliIds(registry.map(a => a.id), registry, detectedClis);
-  const openBroadcast = useUI(s => s.openBroadcast);
   const [open, setOpen] = useState(false);
-  // When spawnTab fires, suppress Radix's auto focus-return so it
-  // doesn't yank focus back to the '+' trigger before our terminal-
-  // focus call lands.
+  // When spawnTab fires, suppress Radix's auto focus-return so it doesn't
+  // yank focus back to the '+' trigger before our terminal-focus lands.
   const suppressDropdownReturn = useRef(false);
-  // Inline rename state: which tab id is being renamed + its draft value.
   const [renaming, setRenaming] = useState<{ id: string; value: string } | null>(null);
+  // Drag-and-drop: index where a dragged tab would land in this strip (null
+  // when nothing is hovering). Drives the insertion bar + the drop position.
+  const [dropIndex, setDropIndex] = useState<number | null>(null);
 
-  // ⌘T from the main pane (handled in useShortcuts) opens this menu so
-  // the user can keyboard-pick an agent / terminal. Scoped by wsId —
-  // multiple workspaces stay mounted, so only the targeted TabBar
-  // reacts. Radix focuses the first item on open; arrow + Enter from
-  // there. Listener identity is stable across renders → mount once.
+  // Insertion index from the pointer x relative to this strip's pills.
+  function dropIndexFromEvent(e: React.DragEvent): number {
+    const pills = Array.from((e.currentTarget as HTMLElement).querySelectorAll("[data-pill]")) as HTMLElement[];
+    for (let i = 0; i < pills.length; i++) {
+      const r = pills[i].getBoundingClientRect();
+      if (e.clientX < r.left + r.width / 2) return i;
+    }
+    return pills.length;
+  }
+  const isTabDrag = (e: React.DragEvent) => e.dataTransfer.types.includes("application/x-termic-tab");
+
+  // ⌘T / ⌘D (handled in useShortcuts) open this menu. Scoped by wsId AND
+  // group so, when split, only the targeted strip reacts (⌘D → right group).
   useEffect(() => {
     const onMenu = (e: Event) => {
-      if ((e as CustomEvent<{ wsId?: string }>).detail?.wsId === ws.id) setOpen(true);
+      const d = (e as CustomEvent<{ wsId?: string; group?: number }>).detail;
+      if (d?.wsId === ws.id && (d.group ?? 0) === group) setOpen(true);
     };
     window.addEventListener("termic-new-tab-menu", onMenu);
     return () => window.removeEventListener("termic-new-tab-menu", onMenu);
-  }, [ws.id]);
+  }, [ws.id, group]);
 
   function commitRename() {
     if (!renaming) return;
@@ -54,12 +132,13 @@ export function TabBar({ ws }: { ws: Workspace }) {
     setRenaming(null);
   }
 
-  // Add a freshly-built terminal tab. `addTab` self-focuses the new
-  // terminal (see store) — all we do here is close the dropdown and
-  // suppress Radix's focus-return so the closing menu doesn't yank
-  // focus back to the '+' trigger before that focus call lands.
+  // Add a freshly-built terminal tab into THIS strip's group. When split we
+  // focus this group first so the store's group-aware addTab routes the new
+  // tab here (not into whichever group last had focus).
   function addAndFocusTab(tab: Tab) {
     suppressDropdownReturn.current = true;
+    const st = useApp.getState();
+    if (st.verticalSplit[ws.id]) st.setSplitFocus(ws.id, group);
     addTab(ws.id, tab);
     setOpen(false);
   }
@@ -69,9 +148,6 @@ export function TabBar({ ws }: { ws: Workspace }) {
     addAndFocusTab({ id: crypto.randomUUID(), type: "terminal", title: displayName, cli });
   }
 
-  /** Plain login-shell tab. `sandboxed` decides whether it spawns
-   *  inside the workspace's seatbelt cage — only meaningful (and only
-   *  offered) when the workspace has the sandbox enabled. */
   function spawnShellTab(sandboxed: boolean) {
     addAndFocusTab({
       id: crypto.randomUUID(),
@@ -83,10 +159,42 @@ export function TabBar({ ws }: { ws: Workspace }) {
   }
 
   return (
-    <div className="termic-tabstrip flex h-9 shrink-0 items-center gap-0 border-b border-[var(--color-border-soft)] bg-[var(--color-bg-1)] pl-2 pr-2 overflow-x-auto overflow-y-hidden">
-      {tabs.map(t => (
+    <div
+      data-strip-group={group}
+      style={style}
+      className={cn(
+        "termic-tabstrip flex h-full min-w-0 items-center gap-0 px-2 overflow-x-auto overflow-y-hidden",
+        className,
+      )}
+      onDragOver={(e) => {
+        if (!isTabDrag(e)) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "move";
+        setDropIndex(dropIndexFromEvent(e));
+      }}
+      onDragLeave={(e) => {
+        // Ignore leaves into descendant elements; clear only when the pointer
+        // actually exits the strip.
+        if (!(e.currentTarget as HTMLElement).contains(e.relatedTarget as Node | null)) setDropIndex(null);
+      }}
+      onDrop={(e) => {
+        const id = e.dataTransfer.getData("application/x-termic-tab");
+        let idx = dropIndexFromEvent(e);
+        setDropIndex(null);
+        if (!id) return;
+        e.preventDefault();
+        // The dragged pill is still in the DOM, so the visual index counts it.
+        // moveTabToPane indexes the target group EXCLUDING the dragged tab, so
+        // a rightward reorder within this same strip must drop one slot left.
+        const origIdx = tabs.findIndex(t => t.id === id);
+        if (origIdx !== -1 && origIdx < idx) idx -= 1;
+        useApp.getState().moveTabToPane(ws.id, id, group, idx);
+      }}
+    >
+      {tabs.map((t, i) => (
         <TabPill
-          key={t.id} ws={ws} tab={t} active={t.id === activeId}
+          key={t.id} ws={ws} tab={t} active={t.id === activeId} focused={focused}
+          dropEdge={dropIndex === i ? "left" : (dropIndex === tabs.length && i === tabs.length - 1 ? "right" : null)}
           onSelect={() => setActive(ws.id, t.id)} onClose={() => requestCloseTab(ws.id, t.id)}
           renaming={renaming?.id === t.id ? renaming.value : null}
           onStartRename={() => setRenaming({ id: t.id, value: t.title })}
@@ -96,7 +204,19 @@ export function TabBar({ ws }: { ws: Workspace }) {
         />
       ))}
 
-      <DropdownRoot open={open} onOpenChange={setOpen}>
+      <DropdownRoot
+        open={open}
+        onOpenChange={(o) => {
+          setOpen(o);
+          // ⌘D opens the right group + this picker. If the user dismisses it
+          // with the right group still empty, collapse (no empty pane).
+          if (!o && group === 1) {
+            const st = useApp.getState();
+            const split = st.verticalSplit[ws.id];
+            if (split && split.rightIds.length === 0) st.mergePanes(ws.id);
+          }
+        }}
+      >
         <DropdownTrigger asChild>
           <Button size="icon" variant="icon" className="ml-1"><Plus className="h-4 w-4" /></Button>
         </DropdownTrigger>
@@ -135,16 +255,7 @@ export function TabBar({ ws }: { ws: Workspace }) {
         </DropdownMenu>
       </DropdownRoot>
 
-      <Tip content="Broadcast a message to all agents from this workspace (⇧⌘B)" side="bottom">
-        <Button
-          size="icon" variant="icon" className="ml-auto"
-          onClick={() => openBroadcast(ws.id)}
-        >
-          <Megaphone className="h-4 w-4" />
-        </Button>
-      </Tip>
-
-      <SplitToggle wsId={ws.id} />
+      {chrome}
     </div>
   );
 }
@@ -167,8 +278,28 @@ function SplitToggle({ wsId }: { wsId: string }) {
   );
 }
 
-function TabPill({ ws, tab, active, onSelect, onClose, renaming, onStartRename, onChangeRename, onCommitRename, onCancelRename }: {
+/** Merge the two vertical-split groups back into one strip. Non-destructive:
+ *  every tab survives. Shown only while split. */
+function UnsplitButton({ wsId }: { wsId: string }) {
+  const mergePanes = useApp(s => s.mergePanes);
+  return (
+    <Tip content="Merge panes (un-split)" side="bottom">
+      <Button size="icon" variant="icon" onClick={() => mergePanes(wsId)}>
+        <SquareSplitHorizontal className="h-4 w-4 text-[var(--color-accent)]" />
+      </Button>
+    </Tip>
+  );
+}
+
+function TabPill({ ws, tab, active, focused, dropEdge, onSelect, onClose, renaming, onStartRename, onChangeRename, onCommitRename, onCancelRename }: {
   ws: Workspace; tab: Tab; active: boolean; onSelect: () => void; onClose: () => void;
+  /** When split, whether this tab's GROUP has keyboard focus. undefined when
+   *  unsplit (treated as focused). Drives the active-underline color so the
+   *  non-focused pane's active tab reads as secondary. */
+  focused?: boolean;
+  /** Drag-and-drop insertion indicator: an accent bar on this pill's left or
+   *  right edge while a tab is being dragged to that slot. */
+  dropEdge?: "left" | "right" | null;
   renaming: string | null;  // current draft value while renaming, else null
   onStartRename: () => void;
   onChangeRename: (v: string) => void;
@@ -197,6 +328,16 @@ function TabPill({ ws, tab, active, onSelect, onClose, renaming, onStartRename, 
 
   return (
     <div
+      data-pill=""
+      data-pill-id={tab.id}
+      // Native HTML5 drag — move the tab between (or within) group strips.
+      // Disabled while renaming so the inline input stays usable.
+      draggable={!isRenaming}
+      onDragStart={(e) => {
+        if (isRenaming) { e.preventDefault(); return; }
+        e.dataTransfer.setData("application/x-termic-tab", tab.id);
+        e.dataTransfer.effectAllowed = "move";
+      }}
       onClick={() => { if (!isRenaming) onSelect(); }}
       onDoubleClick={(e) => {
         e.stopPropagation();
@@ -227,6 +368,13 @@ function TabPill({ ws, tab, active, onSelect, onClose, renaming, onStartRename, 
           : "text-[var(--color-fg-dim)] hover:bg-[var(--color-hover)] hover:text-[var(--color-fg)]",
       )}
     >
+      {/* Drag-and-drop insertion bar — absolute so it never shifts layout. */}
+      {dropEdge && (
+        <span className={cn(
+          "absolute inset-y-0 z-10 w-0.5 bg-[var(--color-accent)]",
+          dropEdge === "left" ? "left-0" : "right-0",
+        )} />
+      )}
       {/* Work-state badge moved to the trailing slot — see below. */}
       {/* Icon slot: Terminals get CLI brand icons, Edit/Diff tabs get dynamic Catppuccin file icons if path is available, else fallback / none */}
       {(tab.type === "terminal" || fileIcon || tab.type === "diff") && (
@@ -306,7 +454,12 @@ function TabPill({ ws, tab, active, onSelect, onClose, renaming, onStartRename, 
         </span>
       )}
       {active && (
-        <span className="absolute inset-x-0 bottom-0 h-[2.5px] bg-[var(--color-accent)]" />
+        <span className={cn(
+          "absolute inset-x-0 bottom-0 h-[2.5px]",
+          // Non-focused pane's active tab gets a muted underline so it's
+          // clear which side ⌘1-9 / ⌘W / new tabs will act on.
+          focused === false ? "bg-[var(--color-fg-faint)]" : "bg-[var(--color-accent)]",
+        )} />
       )}
     </div>
   );

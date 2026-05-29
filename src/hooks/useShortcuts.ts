@@ -13,10 +13,15 @@
 //   ⇧⌘D      → open a new bottom-split terminal in the active workspace
 //             (opens the split if it's not already open) — matches the
 //             iTerm / Terminal.app convention for "horizontal split".
+//   ⌘D       → vertical (side-by-side) tab-group split: open/extend the
+//             split and start a new agent in the right group. NEVER closes
+//             (un-split via the merge button or by draining a group).
+//   ⌘\       → switch keyboard focus between the two split panes.
 import { useEffect } from "react";
 import { useApp } from "@/store/app";
 import { useUI } from "@/store/ui";
 import { requestCloseTab } from "@/lib/closeTab";
+import { groupTabs } from "@/lib/split";
 
 export function useShortcuts() {
   useEffect(() => {
@@ -94,13 +99,14 @@ export function useShortcuts() {
         return;
       }
 
-      // ⌘1..⌘9 → switch to Nth tab in the active workspace (Chrome /
-      // VS Code convention). Indexes the full tab list so position
-      // matches what the user sees in the TabBar.
+      // ⌘1..⌘9 → switch to the Nth tab (Chrome / VS Code convention). When
+      // vertically split, indexes the FOCUSED group's tabs so the position
+      // matches the strip the user is acting in; unsplit, the full list.
       if (/^[1-9]$/.test(e.key)) {
-        if (wsId && tabs.length > 0) {
-          const n = Number(e.key) - 1;
-          const t = tabs[n];
+        if (wsId) {
+          const vs = state.verticalSplit[wsId];
+          const list = vs ? groupTabs(tabs, vs, vs.focused) : tabs;
+          const t = list[Number(e.key) - 1];
           if (t) { e.preventDefault(); state.setActiveTabId(wsId, t.id); }
         }
         return;
@@ -223,6 +229,38 @@ export function useShortcuts() {
         return;
       }
 
+      // ⌘D → vertical (side-by-side) tab-group split. Opens the split (if not
+      // already open) and opens the RIGHT group's new-tab picker so the user
+      // starts a second agent next to the current one. NEVER closes the split
+      // (un-split is the merge button / draining a group). NO isTyping guard —
+      // same xterm hidden-textarea reason as ⇧⌘D.
+      if (e.key.toLowerCase() === "d" && !e.shiftKey && wsId) {
+        e.preventDefault();
+        state.openVerticalSplit(wsId);
+        // The right strip mounts after openVerticalSplit's state commit, so
+        // poll the DOM for it before dispatching the menu event — dispatching
+        // before its listener mounts would miss. Fires exactly once.
+        const openRightPicker = (tries = 20) => {
+          if (document.querySelector('[data-strip-group="1"]')) {
+            window.dispatchEvent(new CustomEvent("termic-new-tab-menu", { detail: { wsId, group: 1 } }));
+            return;
+          }
+          if (tries > 0) requestAnimationFrame(() => openRightPicker(tries - 1));
+        };
+        openRightPicker();
+        return;
+      }
+
+      // ⌘\ → switch keyboard focus between the two vertical-split panes.
+      // No-op (and doesn't trap the key) when the workspace isn't split.
+      if (e.key === "\\" && wsId) {
+        const vs = state.verticalSplit[wsId];
+        if (!vs) return;
+        e.preventDefault();
+        state.setSplitFocus(wsId, vs.focused === 1 ? 0 : 1);
+        return;
+      }
+
       // ⇧⌘B → open the Broadcast dialog for the active workspace (send
       // one message to several open agents at once). NO `isTyping` guard
       // — same xterm hidden-textarea reason as ⇧⌘D.
@@ -245,9 +283,10 @@ export function useShortcuts() {
           state.addBottomTab(wsId);
         } else {
           // Main pane: open the "+" tab menu so the user can pick an
-          // agent / terminal with the keyboard and hit Enter. The
-          // active workspace's TabBar listens for this event.
-          window.dispatchEvent(new CustomEvent("termic-new-tab-menu", { detail: { wsId } }));
+          // agent / terminal with the keyboard and hit Enter. When split,
+          // target the FOCUSED group's strip so the tab lands there.
+          const vs = state.verticalSplit[wsId];
+          window.dispatchEvent(new CustomEvent("termic-new-tab-menu", { detail: { wsId, group: vs ? vs.focused : 0 } }));
         }
         return;
       }

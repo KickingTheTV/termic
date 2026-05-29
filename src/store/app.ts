@@ -6,6 +6,10 @@ import type { Project, Workspace, Tab, TerminalTab } from "@/lib/types";
 import * as ipc from "@/lib/ipc";
 import { focusTerminalTab } from "@/lib/tabFocus";
 import { agentDisplayName } from "@/lib/agents";
+import {
+  type VSplit, DEFAULT_RATIO, clampRatio, groupOf, mirrorActive, reconcileClose,
+  moveTabToGroup as moveTabIds,
+} from "@/lib/split";
 
 interface View {
   /** Underlying page — dashboard / history / empty. NOT "settings": Settings
@@ -50,6 +54,11 @@ interface AppState {
    *  Distinct from `terminalSplit=false`, which fully unmounts and
    *  kills the shells. Persisted. */
   terminalSplitCollapsed: Record<string, boolean>;
+  /** Per-workspace: vertical (side-by-side) tab-group split. Present only
+   *  while a workspace is split. An OVERLAY over the single `tabs[wsId]`
+   *  pool — see `@/lib/split`. In-memory (resets to unsplit on relaunch,
+   *  like `tabs`); only `ratio` is persisted to localStorage. */
+  verticalSplit: Record<string, VSplit | undefined>;
   /** Per-workspace: bottom-terminal tab IDs (each = its own scratch shell).
    *  Lives in memory only — like the main terminal tabs, PTYs die with the app. */
   bottomTabs: Record<string, { id: string; title: string }[]>;
@@ -102,6 +111,21 @@ interface AppState {
   setAllWorkspacesCollapsed: (collapsed: boolean) => void;
   setTerminalSplitHeight: (wsId: string, px: number) => void;
   toggleTerminalSplitCollapsed: (wsId: string) => void;
+  /** Open the vertical split (no-op if already split). Seeds the left group
+   *  with the current active tab and focuses the (empty) right group so the
+   *  next added tab lands there. ⌘D. */
+  openVerticalSplit: (wsId: string) => void;
+  /** Merge the two groups back into one strip, preserving every tab. Focus
+   *  follows to the focused group's active tab. Non-destructive un-split. */
+  mergePanes: (wsId: string) => void;
+  /** Move keyboard focus to a group (0 = left, 1 = right) and focus its
+   *  active terminal. No-op when unsplit. ⌘\\. */
+  setSplitFocus: (wsId: string, group: 0 | 1) => void;
+  /** Set the left-group width fraction (0..1, clamped + persisted). */
+  setSplitRatio: (wsId: string, ratio: number) => void;
+  /** Move a tab into a group at a drop position (drag-and-drop between
+   *  strips). Reorders the pool; merges if the source group empties. */
+  moveTabToPane: (wsId: string, tabId: string, group: 0 | 1, dropIndex: number) => void;
   /** Returns the id of the new bottom tab. */
   addBottomTab: (wsId: string) => string;
   closeBottomTab: (wsId: string, tabId: string) => void;
@@ -138,6 +162,7 @@ const LS_RPANEL  = "rightPanelHidden";
 const LS_SPLIT   = "terminalSplit";       // Record<wsId, boolean>
 const LS_SPLITH  = "terminalSplitHeight"; // Record<wsId, number>
 const LS_SPLITC  = "terminalSplitCollapsed"; // Record<wsId, boolean>
+const LS_VRATIO  = "verticalSplitRatio";   // Record<wsId, number> (left-group fraction)
 const LS_SBW     = "sidebarWidth";
 const LS_RPW     = "rightPanelWidth";
 const LS_RFH     = "rightFooterHeight";
@@ -151,6 +176,7 @@ const initialHidden  = (() => { try { return localStorage.getItem(LS_RPANEL)  ==
 const initialSplit   = (() => { try { return JSON.parse(localStorage.getItem(LS_SPLIT)  || "{}"); } catch { return {}; } })();
 const initialSplitH  = (() => { try { return JSON.parse(localStorage.getItem(LS_SPLITH) || "{}"); } catch { return {}; } })();
 const initialSplitC  = (() => { try { return JSON.parse(localStorage.getItem(LS_SPLITC) || "{}"); } catch { return {}; } })();
+const initialVRatio  = (() => { try { return JSON.parse(localStorage.getItem(LS_VRATIO) || "{}"); } catch { return {}; } })() as Record<string, number>;
 const numOrDefault = (k: string, fallback: number) => {
   // Math.round on read too — protects against any older saved fractional
   // value sneaking through and re-blurring the layout on next launch.
@@ -176,6 +202,7 @@ export const useApp = create<AppState>((set, get) => ({
   terminalSplit: initialSplit,
   terminalSplitHeight: initialSplitH,
   terminalSplitCollapsed: initialSplitC,
+  verticalSplit: {},
   bottomTabs: {},
   activeBottomTab: {},
   mountedWorkspaces: new Set<string>(),
@@ -341,6 +368,117 @@ export const useApp = create<AppState>((set, get) => ({
     try { localStorage.setItem(LS_SPLITC, JSON.stringify(next)); } catch {}
     return { terminalSplitCollapsed: next };
   }),
+
+  // ── vertical (side-by-side) tab-group split ──
+  // The overlay lives in `verticalSplit[wsId]`; `tabs[wsId]` stays the single
+  // canonical pool. `activeTab[wsId]` mirrors the FOCUSED group's active tab
+  // so every legacy reader keeps resolving. See `@/lib/split`.
+  openVerticalSplit: (wsId) => set(s => {
+    if (s.verticalSplit[wsId]) return s; // already split
+    const active = s.activeTab[wsId] || s.tabs[wsId]?.[0]?.id || "";
+    if (!active) return s; // nothing to split
+    const ratio = clampRatio(initialVRatio[wsId] ?? DEFAULT_RATIO);
+    // Right group starts empty + focused so ⌘D's picked agent lands there.
+    // The mirror stays on the left active until a right tab exists (an empty
+    // right group has no valid active to mirror).
+    const vs: VSplit = { rightIds: [], activeLeft: active, activeRight: "", focused: 1, ratio };
+    return { verticalSplit: { ...s.verticalSplit, [wsId]: vs } };
+  }),
+
+  mergePanes: (wsId) => {
+    let focusId = "";
+    set(s => {
+      const vs = s.verticalSplit[wsId];
+      if (!vs) return s;
+      focusId = mirrorActive(vs) || vs.activeLeft || vs.activeRight || "";
+      const { [wsId]: _drop, ...rest } = s.verticalSplit; void _drop;
+      return {
+        verticalSplit: rest,
+        activeTab: focusId ? { ...s.activeTab, [wsId]: focusId } : s.activeTab,
+      };
+    });
+    if (focusId) focusTerminalTab(focusId);
+  },
+
+  setSplitFocus: (wsId, group) => {
+    let focusId = "";
+    set(s => {
+      const vs = s.verticalSplit[wsId];
+      if (!vs || vs.focused === group) return s;
+      // Never focus an empty right group: there'd be no active tab to mirror,
+      // desyncing activeTab. (Left is never empty while split.)
+      if (group === 1 && vs.rightIds.length === 0) return s;
+      const nv: VSplit = { ...vs, focused: group };
+      focusId = mirrorActive(nv) || s.activeTab[wsId] || "";
+      return {
+        verticalSplit: { ...s.verticalSplit, [wsId]: nv },
+        activeTab: focusId ? { ...s.activeTab, [wsId]: focusId } : s.activeTab,
+      };
+    });
+    if (focusId) focusTerminalTab(focusId);
+  },
+
+  setSplitRatio: (wsId, ratio) => set(s => {
+    const vs = s.verticalSplit[wsId];
+    if (!vs) return s;
+    const r = clampRatio(ratio);
+    if (r === vs.ratio) return s;
+    const persisted = { ...initialVRatio, [wsId]: r };
+    // Mutate the in-memory seed map too so a same-session re-split restores it.
+    (initialVRatio as Record<string, number>)[wsId] = r;
+    try { localStorage.setItem(LS_VRATIO, JSON.stringify(persisted)); } catch {}
+    return { verticalSplit: { ...s.verticalSplit, [wsId]: { ...vs, ratio: r } } };
+  }),
+
+  moveTabToPane: (wsId, tabId, group, dropIndex) => {
+    let focusId = "";
+    set(s => {
+      const vs = s.verticalSplit[wsId];
+      const list = s.tabs[wsId] || [];
+      if (!list.some(t => t.id === tabId)) return s;
+      const byIdReorder = new Map(list.map(t => [t.id, t]));
+      // Unsplit: a drop is just a reorder within the single strip (group 0,
+      // empty right membership). Make the dragged tab active + focused.
+      if (!vs) {
+        const { poolIds } = moveTabIds(list.map(t => t.id), [], tabId, 0, dropIndex);
+        focusId = tabId;
+        return {
+          tabs: { ...s.tabs, [wsId]: poolIds.map(id => byIdReorder.get(id)!).filter(Boolean) },
+          activeTab: { ...s.activeTab, [wsId]: tabId },
+        };
+      }
+      const { poolIds, rightIds } = moveTabIds(list.map(t => t.id), vs.rightIds, tabId, group, dropIndex);
+      // Reorder the Tab objects to the new pool order.
+      const byId = new Map(list.map(t => [t.id, t]));
+      const nextTabs = poolIds.map(id => byId.get(id)!).filter(Boolean);
+      // Did the SOURCE group empty out? left = pool minus right.
+      const leftCount = poolIds.filter(id => !rightIds.includes(id)).length;
+      const rightCount = rightIds.length;
+      if (leftCount === 0 || rightCount === 0) {
+        // Source emptied → merge back to one strip; the moved tab is active.
+        focusId = tabId;
+        const { [wsId]: _drop, ...rest } = s.verticalSplit; void _drop;
+        return {
+          tabs: { ...s.tabs, [wsId]: nextTabs },
+          verticalSplit: rest,
+          activeTab: { ...s.activeTab, [wsId]: tabId },
+        };
+      }
+      const nv: VSplit = {
+        ...vs,
+        rightIds,
+        focused: group,
+        ...(group === 1 ? { activeRight: tabId } : { activeLeft: tabId }),
+      };
+      focusId = tabId;
+      return {
+        tabs: { ...s.tabs, [wsId]: nextTabs },
+        verticalSplit: { ...s.verticalSplit, [wsId]: nv },
+        activeTab: { ...s.activeTab, [wsId]: tabId },
+      };
+    });
+    if (focusId) focusTerminalTab(focusId);
+  },
   enableFooterTerm:  (wsId) => set(s => ({ footerTerm: { ...s.footerTerm, [wsId]: true } })),
   disableFooterTerm: (wsId) => set(s => {
     const { [wsId]: _, ...rest } = s.footerTerm; void _;
@@ -446,6 +584,19 @@ export const useApp = create<AppState>((set, get) => ({
   addTab: (wsId, tab) => {
     set(s => {
       const next = [...(s.tabs[wsId] || []), tab];
+      const vs = s.verticalSplit[wsId];
+      if (vs) {
+        // New tab joins the FOCUSED group and becomes its active. (⌘D sets
+        // focused=right before opening the picker, so picked agents land right.)
+        const nv: VSplit = vs.focused === 1
+          ? { ...vs, rightIds: [...vs.rightIds, tab.id], activeRight: tab.id }
+          : { ...vs, activeLeft: tab.id };
+        return {
+          tabs: { ...s.tabs, [wsId]: next },
+          verticalSplit: { ...s.verticalSplit, [wsId]: nv },
+          activeTab: { ...s.activeTab, [wsId]: tab.id },
+        };
+      }
       return { tabs: { ...s.tabs, [wsId]: next }, activeTab: { ...s.activeTab, [wsId]: tab.id } };
     });
     // A new terminal tab grabs focus so the user can type immediately.
@@ -463,6 +614,36 @@ export const useApp = create<AppState>((set, get) => ({
     // Best-effort PTY kill; ignore failures (already-dead PTYs etc.).
     if (closing.type === "terminal" && closing.ptyId) ipc.ptyKill(closing.ptyId).catch(() => {});
     const next = list.filter(t => t.id !== tabId);
+
+    // ── split path ── reconcile group membership + both actives; merge back
+    // to one strip when a group empties. Fall through to sleep only in the
+    // (transient empty-right) edge where the very last tab is closed.
+    const vs = s.verticalSplit[wsId];
+    if (vs) {
+      const leftOrder  = list.filter(t => !vs.rightIds.includes(t.id)).map(t => t.id);
+      const rightOrder = list.filter(t =>  vs.rightIds.includes(t.id)).map(t => t.id);
+      const { vsplit, focusId: fid } = reconcileClose(vs, tabId, leftOrder, rightOrder);
+      const isLast = next.length === 0;
+      const nextVerticalSplit = { ...s.verticalSplit };
+      delete nextVerticalSplit[wsId];
+      if (vsplit && !isLast) nextVerticalSplit[wsId] = vsplit;
+      const mirror = (vsplit && !isLast) ? mirrorActive(vsplit) : fid;
+      const update: Partial<typeof s> = {
+        tabs: { ...s.tabs, [wsId]: next },
+        verticalSplit: nextVerticalSplit,
+        activeTab: { ...s.activeTab, [wsId]: mirror || s.activeTab[wsId] },
+      };
+      if (isLast) {
+        const mounted = new Set(s.mountedWorkspaces);
+        mounted.delete(wsId);
+        (update as any).mountedWorkspaces = mounted;
+        if (s.activeWorkspaceId === wsId) (update as any).activeWorkspaceId = null;
+      } else {
+        focusId = fid;
+      }
+      return update as any;
+    }
+
     const wasActive = s.activeTab[wsId] === tabId;
     let active = s.activeTab[wsId];
     if (wasActive) active = next[Math.max(0, idx - 1)]?.id || next[0]?.id || "";
@@ -530,6 +711,18 @@ export const useApp = create<AppState>((set, get) => ({
       }
       return t;
     });
+    // When split, selecting a tab makes it the active tab of WHICHEVER group
+    // holds it, and focuses that group. `activeTab` mirrors it either way.
+    const vs = s.verticalSplit[wsId];
+    if (vs) {
+      const g = groupOf(vs, tabId);
+      const nv: VSplit = { ...vs, focused: g, ...(g === 1 ? { activeRight: tabId } : { activeLeft: tabId }) };
+      return {
+        activeTab: { ...s.activeTab, [wsId]: tabId },
+        tabs: { ...s.tabs, [wsId]: next },
+        verticalSplit: { ...s.verticalSplit, [wsId]: nv },
+      };
+    }
     return {
       activeTab: { ...s.activeTab, [wsId]: tabId },
       tabs: { ...s.tabs, [wsId]: next },
@@ -559,21 +752,42 @@ export const useApp = create<AppState>((set, get) => ({
 
   openPreviewTab: (wsId, data) => set(s => {
     const list = s.tabs[wsId] || [];
+    const vs = s.verticalSplit[wsId];
+    // When split, files open into the RIGHT group ("agent left, code right").
+    //   place(id, intoRight=true)  → ensure id is in the right group + focus right.
+    //   place(id, intoRight=false) → activate id where it already lives (existing tab).
+    // Returns the verticalSplit patch, or {} when unsplit. `activeTab` mirrors
+    // the focused group's active = the target id either way.
+    const place = (id: string, intoRight: boolean) => {
+      if (!vs) return {};
+      if (intoRight) {
+        const rightIds = vs.rightIds.includes(id) ? vs.rightIds : [...vs.rightIds, id];
+        return { verticalSplit: { ...s.verticalSplit, [wsId]: { ...vs, rightIds, activeRight: id, focused: 1 } as VSplit } };
+      }
+      const g = groupOf(vs, id);
+      const nv: VSplit = { ...vs, focused: g, ...(g === 1 ? { activeRight: id } : { activeLeft: id }) };
+      return { verticalSplit: { ...s.verticalSplit, [wsId]: nv } };
+    };
+
     const existing = list.find(t => t.type === data.type && (t as any).path === data.path);
     if (existing) {
-      // If a revealAt was requested (Find-in-Files click), refresh it on
-      // the existing tab so EditorPane scrolls to the new line. Otherwise
-      // leave the tab as-is.
+      // Already open somewhere — activate it in place (don't yank it across
+      // panes). Refresh revealAt (Find-in-Files click) so EditorPane scrolls.
       const next = data.revealAt && existing.type === "edit"
         ? list.map(t => t.id === existing.id ? { ...t, revealAt: data.revealAt } as Tab : t)
         : list;
       return {
         tabs: { ...s.tabs, [wsId]: next },
-        activeTab: { ...s.activeTab, [wsId]: existing.id }
+        activeTab: { ...s.activeTab, [wsId]: existing.id },
+        ...place(existing.id, false),
       };
     }
 
-    const previewTab = list.find(t => t.preview);
+    // Reuse a preview tab — scoped to the RIGHT group when split so a left
+    // pane's preview tab is never hijacked.
+    const previewTab = vs
+      ? list.find(t => t.preview && vs.rightIds.includes(t.id))
+      : list.find(t => t.preview);
     if (previewTab) {
       const next = list.map(t => t.id === previewTab.id ? {
         ...t,
@@ -588,7 +802,8 @@ export const useApp = create<AppState>((set, get) => ({
       } as Tab : t);
       return {
         tabs: { ...s.tabs, [wsId]: next },
-        activeTab: { ...s.activeTab, [wsId]: previewTab.id }
+        activeTab: { ...s.activeTab, [wsId]: previewTab.id },
+        ...place(previewTab.id, true),
       };
     }
 
@@ -602,7 +817,8 @@ export const useApp = create<AppState>((set, get) => ({
     } as any;
     return {
       tabs: { ...s.tabs, [wsId]: [...list, newTab] },
-      activeTab: { ...s.activeTab, [wsId]: newTab.id }
+      activeTab: { ...s.activeTab, [wsId]: newTab.id },
+      ...place(newTab.id, true),
     };
   }),
 
@@ -738,3 +954,8 @@ export const useWorkspaceTabs = (wsId: string | null | undefined) =>
   useApp(s => (wsId ? (s.tabs[wsId] ?? EMPTY_TABS) : EMPTY_TABS));
 export const useActiveTabId = (wsId: string | null | undefined) =>
   useApp(s => (wsId ? s.activeTab[wsId] : undefined));
+// Vertical-split overlay for a workspace (undefined = unsplit). Returns the
+// stored object reference, which is stable until a split mutation — safe to
+// select directly. Derive left/right tab arrays in the component body.
+export const useVSplit = (wsId: string | null | undefined) =>
+  useApp(s => (wsId ? s.verticalSplit[wsId] : undefined));

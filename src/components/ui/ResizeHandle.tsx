@@ -17,9 +17,12 @@ interface Props {
   /** Optional: called once when drag ends (e.g., persist final value). */
   onEnd?: () => void;
   className?: string;
+  /** Optional inline style — e.g. a dynamic `left` for the vertical-split
+   *  divider, which sits at a measured pixel offset rather than a fixed edge. */
+  style?: React.CSSProperties;
 }
 
-export function ResizeHandle({ direction, onDrag, onStart, onEnd, className }: Props) {
+export function ResizeHandle({ direction, onDrag, onStart, onEnd, className, style }: Props) {
   const lastRef = useRef<number | null>(null);
 
   function onMouseDown(e: React.MouseEvent) {
@@ -55,6 +58,7 @@ export function ResizeHandle({ direction, onDrag, onStart, onEnd, className }: P
   return (
     <div
       onMouseDown={onMouseDown}
+      style={style}
       className={cn(
         "absolute z-20 group",
         // 1px wide/tall handle, offset by 1px so it straddles the panel edge.

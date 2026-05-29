@@ -83,6 +83,19 @@ Three tabs. Setup + Run stream live output via `useScriptRuns` (per-(ws,kind) st
 
 `workspace_archive` sweeps `RUNNING_SCRIPTS` for the ws and SIGTERMs each before tearing down — otherwise dev servers keep their ports forever.
 
+## Vertical split (tab groups, ⌘D)
+
+VS Code-style side-by-side split of a workspace's main pane into two tab **groups** (left/right). Distinct from and orthogonal to the bottom scratch-shell split (`terminalSplit`, ⇧⌘D), which still spans full width *below* both groups.
+
+- **Data model** (`src/lib/split.ts` + `useApp.verticalSplit`): an OVERLAY over the single `tabs[wsId]` pool, present only while split. `VSplit = { rightIds, activeLeft, activeRight, focused, ratio }`. Left group = pool minus `rightIds`; right group = pool ∩ `rightIds`. There is no second tab list. `activeTab[wsId]` is kept as a **mirror** of the focused group's active id, so every legacy reader (`useActiveTabId`, sidebar) resolves unchanged. In-memory like `tabs` (resets to unsplit on relaunch); only `ratio` persists (`LS_VRATIO`). Pure reducers (`reconcileClose`, `moveTabToGroup`, `neighborAfterClose`) live in `split.ts` so they're testable without a DOM.
+- **Single parent fiber is mandatory** (`WorkspaceView`): ALL panes render under the one permanent `relative min-h-0 flex-1` container, positioned by inline `left`/`right` (computed from a measured, `Math.round`ed `ratio` split point) + `visibility`. NEVER branch `tabs.map` into two column `<div>`s and NEVER swap the pane container between split/unsplit — either reparents fibers and respawns every PTY on split-toggle / tab-move. The two strips (`TabBar` → `TabStrip` per group) hold no PTY state, so rendering two is free.
+- **Focus vs. visibility** (KTD3): `TerminalPane`'s `active` prop = the FOCUSED group's active tab only (exactly one true app-wide) so the two visible terminals never fight over `.focus()` (`TerminalPane.tsx` focus effect). Per-group active drives visibility; the non-focused visible pane refits via its own `ResizeObserver`.
+- **Width alignment**: `TabBar` and `WorkspaceView` both measure their (equal) width via `useElementWidth` and round to the same integer split point, so the strip divider and pane divider stay pixel-aligned (fractional widths blur glyphs in WKWebView).
+- **Shortcuts** (`useShortcuts`): ⌘D opens/extends the split + opens the RIGHT group's new-tab picker (NEVER closes); ⌘\\ switches pane focus; ⌘1-9 / ⌘T target the focused group. ⌘D dispatches `termic-new-tab-menu` with `{wsId, group}` after polling the DOM for the right strip (it mounts post-commit). Dismissing the picker with the right group still empty collapses the split.
+- **Un-split** is non-destructive: the `SquareSplitHorizontal` toolbar button (`mergePanes`) folds both groups back into one strip keeping every tab; draining a group's last tab auto-merges (mirrors the bottom split).
+- **File opens route right** (`openPreviewTab`): *All files* / *Changes* / ⌘P / ⇧⌘F open edit/diff tabs into the right group when split ("agent left, code right"); already-open files activate in place.
+- **Drag-and-drop** (`TabStrip`, native HTML5 DnD, no library): drag a pill between strips → `moveTabToPane` updates `rightIds` + reorders the pool; unsplit drops reorder within the single strip.
+
 ## Performance bear traps & wins
 
 1. **Lazy editor.** `EditorPane`/`DiffPane` via `React.lazy` in `WorkspaceView`. Don't break.
